@@ -52,6 +52,7 @@ Thumbs.db
 
 # Wrangler
 .wrangler/
+.local-d1-backups/
 
 # Development planning and notes
 feature-planning/

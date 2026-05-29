@@ -7,9 +7,14 @@
 import { fetchRedditPosts } from '../services/reddit.service.js';
 import { analyzeWithOpenAI } from '../services/ai.service.js';
 import { storeInDatabase } from '../services/database.service.js';
-import { clearCachePattern } from '../services/cache.service.js';
 // Import platform configurations
 import { getPlatformConfig, DEFAULT_PLATFORM } from '../config/platforms.js';
+
+function debugLog(env, ...args) {
+  if (env.DEBUG_LOGS === 'true') {
+    console.log(...args);
+  }
+}
 
 /**
  * Main Reddit data collection function for cron jobs
@@ -23,7 +28,7 @@ export async function collectRedditData(env, platformId = DEFAULT_PLATFORM, subr
     // Get platform configuration
     const platformConfig = getPlatformConfig(platformId);
     console.log(`Starting Reddit data collection for platform: ${platformConfig.name}...`);
-    console.log('Environment check:', {
+    debugLog(env, 'Environment check:', {
       hasRedditClientId: !!env.REDDIT_CLIENT_ID,
       hasRedditClientSecret: !!env.REDDIT_CLIENT_SECRET,
       hasOpenAiKey: !!env.OPENAI_API_KEY,
@@ -80,9 +85,9 @@ export async function collectRedditData(env, platformId = DEFAULT_PLATFORM, subr
     await storeInDatabase(analyzedPosts, analyzedComments, env, platformConfig.id);
     
     // Immediately refresh cache after data collection to ensure users always get cached responses
-    console.log('Refreshing API cache after data collection...');
+    debugLog(env, 'Refreshing API cache after data collection...');
     await refreshAllEndpointCaches(env);
-    console.log('Cache refresh completed - users will get instant responses');
+    console.log(`Collection completed for ${platformConfig.name}: ${analyzedPosts.length} posts, ${analyzedComments.length} comments`);
     
     return new Response(`Collection completed: ${analyzedPosts.length} posts, ${analyzedComments.length} comments stored (some may need reevaluation)`);
   } catch (error) {
@@ -146,39 +151,55 @@ export async function collectAllPlatformsData(env) {
 }
 
 /**
+ * Compact old raw Reddit text while preserving analytics fields.
+ * Keeps titles/content/body for the most recent 30 days only.
+ */
+export async function compactOldRawText(env) {
+  const postsResult = await env.DB.prepare(`
+    UPDATE posts
+    SET title = NULL,
+        content = NULL
+    WHERE processed_at >= datetime('now', '-45 days')
+      AND processed_at < datetime('now', '-30 days')
+      AND (title IS NOT NULL OR content IS NOT NULL)
+  `).run();
+
+  const commentsResult = await env.DB.prepare(`
+    UPDATE comments
+    SET body = NULL
+    WHERE processed_at >= datetime('now', '-45 days')
+      AND processed_at < datetime('now', '-30 days')
+      AND body IS NOT NULL
+  `).run();
+
+  const postsChanged = postsResult.meta?.changes ?? 0;
+  const commentsChanged = commentsResult.meta?.changes ?? 0;
+  console.log(`Raw text retention compacted ${postsChanged} posts and ${commentsChanged} comments`);
+
+  return {
+    posts_compacted: postsChanged,
+    comments_compacted: commentsChanged
+  };
+}
+
+/**
  * Refresh all endpoint caches immediately after data collection
  * Ensures users always get cached responses without triggering DB queries
  */
 export async function refreshAllEndpointCaches(env) {
   try {
-    console.log('Refreshing all endpoint caches...');
-    
-    // List of all API endpoints to refresh
-    const endpoints = [
-      'current-sentiment',
-      'hourly-data', 
-      'topics',
-      'keywords',
-      'recent-posts',
-      'platforms'
+    debugLog(env, 'Refreshing dashboard-focused endpoint caches...');
+
+    const targets = [
+      { endpoint: 'dashboard', queryParams: 'period=24h' },
+      { endpoint: 'dashboard', queryParams: 'period=all' },
+      { endpoint: 'platforms', queryParams: '' }
     ];
-    
-    const periods = ['24h']; // Main period used by frontend
-    
-    // Refresh cache for each endpoint
-    const promises = [];
-    for (const endpoint of endpoints) {
-      if (endpoint === 'platforms') {
-        // Platforms doesn't use period parameter
-        promises.push(refreshEndpointCache(env, endpoint, ''));
-      } else {
-        // Refresh with default period
-        promises.push(refreshEndpointCache(env, endpoint, `period=${periods[0]}`));
-      }
-    }
-    
-    await Promise.all(promises);
-    console.log('All endpoint caches refreshed successfully');
+
+    await Promise.all(targets.map(target => (
+      refreshEndpointCache(env, target.endpoint, target.queryParams)
+    )));
+    debugLog(env, 'Dashboard-focused endpoint caches refreshed successfully');
   } catch (error) {
     console.error('Cache refresh error:', error);
     throw error;
@@ -191,7 +212,7 @@ export async function refreshAllEndpointCaches(env) {
 async function refreshEndpointCache(env, endpoint, queryParams) {
   try {
     const url = queryParams ? `/${endpoint}?${queryParams}` : `/${endpoint}`;
-    console.log(`Refreshing cache for: ${url}`);
+    debugLog(env, `Refreshing cache for: ${url}`);
     
     // Import the specific handler functions
     const { 
@@ -200,7 +221,8 @@ async function refreshEndpointCache(env, endpoint, queryParams) {
       getTopicData, 
       getKeywordData, 
       getRecentPosts, 
-      getPlatformData 
+      getPlatformData,
+      getDashboardData
     } = await import('./api.handlers.js');
     
     // Create a real URL object with the full URL
@@ -209,27 +231,30 @@ async function refreshEndpointCache(env, endpoint, queryParams) {
     // Call the appropriate handler function
     let response;
     switch (endpoint) {
-      case 'current-sentiment':
-        response = await getCurrentSentiment(env, fullUrl);
-        break;
-      case 'hourly-data':
-        response = await getTimeSeriesData(env, fullUrl);
-        break;
-      case 'topics':
-        response = await getTopicData(env, fullUrl);
-        break;
-      case 'keywords':
-        response = await getKeywordData(env, fullUrl);
-        break;
-      case 'recent-posts':
-        response = await getRecentPosts(env, fullUrl);
-        break;
-      case 'platforms':
-        response = await getPlatformData(env, fullUrl);
-        break;
-      default:
-        console.warn(`Unknown endpoint for cache warming: ${endpoint}`);
-        return;
+    case 'current-sentiment':
+      response = await getCurrentSentiment(env, fullUrl);
+      break;
+    case 'hourly-data':
+      response = await getTimeSeriesData(env, fullUrl);
+      break;
+    case 'topics':
+      response = await getTopicData(env, fullUrl);
+      break;
+    case 'keywords':
+      response = await getKeywordData(env, fullUrl);
+      break;
+    case 'recent-posts':
+      response = await getRecentPosts(env, fullUrl);
+      break;
+    case 'platforms':
+      response = await getPlatformData(env, fullUrl);
+      break;
+    case 'dashboard':
+      response = await getDashboardData(env, fullUrl);
+      break;
+    default:
+      console.warn(`Unknown endpoint for cache warming: ${endpoint}`);
+      return;
     }
     
     // Consume the response to ensure cache is populated

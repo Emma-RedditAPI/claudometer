@@ -15,9 +15,9 @@ import { getRedditAccessToken, fetchRedditPosts } from './services/reddit.servic
 import { analyzeWithOpenAI } from './services/ai.service.js';
 
 // Import handler functions
-import { getCurrentSentiment, getTimeSeriesData, getTopicData, getKeywordData, getRecentPosts, getPlatformData } from './handlers/api.handlers.js';
+import { getCurrentSentiment, getTimeSeriesData, getTopicData, getKeywordData, getRecentPosts, getPlatformData, getDashboardData } from './handlers/api.handlers.js';
 import { getDevPosts, reevaluateSentiments, rollbackSentiments, getEventsAdmin, getDevEvents, createEvent, updateEvent, deleteEvent, clearCache, manualCollectClaude, manualCollectChatGPT, manualCollectGemini, manualCollectAllPlatforms, manualCollectPlatform } from './handlers/dev.handlers.js';
-import { collectRedditData } from './handlers/cron.handlers.js';
+import { collectRedditData, compactOldRawText, refreshAllEndpointCaches } from './handlers/cron.handlers.js';
 import { CLAUDE_PLATFORM, CHATGPT_PLATFORM, GEMINI_PLATFORM } from './config/platforms.js';
 
 
@@ -50,6 +50,8 @@ export default {
         return await getRecentPosts(env, url);
       } else if (path === '/platforms') {
         return await getPlatformData(env, url);
+      } else if (path === '/dashboard') {
+        return await getDashboardData(env, url);
 
       // Development endpoints (DEV_MODE_ENABLED required)
       } else if (path === '/dev/posts' && env.DEV_MODE_ENABLED === 'true') {
@@ -107,6 +109,17 @@ export default {
       const currentTime = new Date();
       const minutes = currentTime.getMinutes();
       
+      if (event.cron === '45 3 * * *') {
+        console.log(`Running daily raw text retention at ${currentTime.toISOString()}`);
+        ctx.waitUntil(compactOldRawText(env));
+        return;
+      }
+
+      if (minutes === 45) {
+        ctx.waitUntil(refreshAllEndpointCaches(env));
+        return;
+      }
+
       // Determine which platform to collect data for based on cron schedule
       let platform = null;
       if (minutes >= 0 && minutes < 15) {

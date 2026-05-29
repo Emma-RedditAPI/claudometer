@@ -28,6 +28,10 @@ const Claudometer = () => {
     ? 'https://api.claudometer.app' 
     : 'http://localhost:8787';
 
+  const fetchOptions = useMemo(() => process.env.NODE_ENV === 'production'
+    ? undefined
+    : { cache: 'no-store' as RequestCache }, []);
+
 
   // Compute filtered sentiment data based on selected platforms
   const filteredSentimentData = useMemo(() => {
@@ -259,26 +263,64 @@ const Claudometer = () => {
     try {
       setLoading(true);
       setError(null);
-      
-      // Fetch data with delays to avoid overloading API
+
+      const applyDashboardData = (
+        currentData: any,
+        hourlyDataRaw: any,
+        topicsDataRaw: any,
+        keywordsDataRaw: any,
+        postsDataRaw: any,
+        platformsData: any
+      ) => {
+        setCurrentSentimentData(currentData);
+        setHourlyData(hourlyDataRaw.data || []);
+
+        const sortedPosts = (postsDataRaw || []).sort((a: any, b: any) => {
+          const dateA = new Date(a.created_at || a.time);
+          const dateB = new Date(b.created_at || b.time);
+          return dateB.getTime() - dateA.getTime();
+        });
+
+        setRecentPosts(sortedPosts);
+        setTopicData(topicsDataRaw || {});
+        setKeywordData(keywordsDataRaw || {});
+        setPlatforms(platformsData || []);
+        setNextRefresh(getNextRefreshTime());
+      };
+
+      const dashboardRes = await fetch(`${API_BASE}/dashboard?period=${timeframe}`, fetchOptions);
+      if (dashboardRes.ok) {
+        const dashboardData = await dashboardRes.json();
+        applyDashboardData(
+          dashboardData.current_sentiment,
+          dashboardData.hourly_data,
+          dashboardData.topics,
+          dashboardData.keywords,
+          dashboardData.recent_posts,
+          dashboardData.platforms
+        );
+        return;
+      }
+
+      // Fallback for deployment windows where the Worker does not have /dashboard yet.
       const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
       
-      const currentRes = await fetch(`${API_BASE}/current-sentiment?period=${timeframe}`);
+      const currentRes = await fetch(`${API_BASE}/current-sentiment?period=${timeframe}`, fetchOptions);
       await delay(200);
       
-      const hourlyRes = await fetch(`${API_BASE}/hourly-data?period=${timeframe}`);
+      const hourlyRes = await fetch(`${API_BASE}/hourly-data?period=${timeframe}`, fetchOptions);
       await delay(200);
       
-      const topicsRes = await fetch(`${API_BASE}/topics?period=${timeframe}`);
+      const topicsRes = await fetch(`${API_BASE}/topics?period=${timeframe}`, fetchOptions);
       await delay(200);
       
-      const keywordsRes = await fetch(`${API_BASE}/keywords?period=${timeframe}`);
+      const keywordsRes = await fetch(`${API_BASE}/keywords?period=${timeframe}`, fetchOptions);
       await delay(200);
       
-      const postsRes = await fetch(`${API_BASE}/recent-posts?period=${timeframe}`);
+      const postsRes = await fetch(`${API_BASE}/recent-posts?period=${timeframe}`, fetchOptions);
       await delay(200);
       
-      const platformsRes = await fetch(`${API_BASE}/platforms`);
+      const platformsRes = await fetch(`${API_BASE}/platforms`, fetchOptions);
 
       // Parse responses
       const currentData = await currentRes.json();
@@ -287,27 +329,7 @@ const Claudometer = () => {
       const keywordsDataRaw = await keywordsRes.json();
       const postsDataRaw = await postsRes.json();
       const platformsData = await platformsRes.json();
-
-      // Store all platform data for client-side filtering
-      setCurrentSentimentData(currentData);
-      
-      // Handle new multi-platform hourly data structure
-      setHourlyData(hourlyDataRaw.data || []);
-      
-      // Store raw data for filtering (sort posts by most recent first)
-      const sortedPosts = (postsDataRaw || []).sort((a: any, b: any) => {
-        const dateA = new Date(a.created_at || a.time);
-        const dateB = new Date(b.created_at || b.time);
-        return dateB.getTime() - dateA.getTime();
-      });
-      // Set data directly - now expecting platform-grouped objects
-      setRecentPosts(sortedPosts);
-      setTopicData(topicsDataRaw || {});
-      setKeywordData(keywordsDataRaw || {});
-      setPlatforms(platformsData || []);
-
-      // Update next refresh time
-      setNextRefresh(getNextRefreshTime());
+      applyDashboardData(currentData, hourlyDataRaw, topicsDataRaw, keywordsDataRaw, postsDataRaw, platformsData);
 
     } catch (err) {
       console.error('Error fetching data:', err);
@@ -315,7 +337,7 @@ const Claudometer = () => {
     } finally {
       setLoading(false);
     }
-  }, [timeframe, API_BASE]);
+  }, [timeframe, API_BASE, fetchOptions]);
 
   // Initial fetch and scheduled refresh
   useEffect(() => {
@@ -339,11 +361,6 @@ const Claudometer = () => {
 
     const timeoutId = scheduleNextFetch();
     return () => clearTimeout(timeoutId);
-  }, [fetchData]);
-
-  // Re-fetch data when timeframe changes
-  useEffect(() => {
-    fetchData();
   }, [fetchData]);
 
   const getSentimentColor = (sentiment: number) => {

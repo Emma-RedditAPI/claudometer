@@ -11,7 +11,9 @@
  * @param {string} platformId - Platform identifier (default: 'claude')
  */
 export async function storeInDatabase(posts, comments, env, platformId = 'claude') {
-  console.log(`storeInDatabase called with ${posts.length} posts, ${comments.length} comments for platform: ${platformId}`);
+  if (env.DEBUG_LOGS === 'true') {
+    console.log(`storeInDatabase called with ${posts.length} posts, ${comments.length} comments for platform: ${platformId}`);
+  }
   
   if (!env.DB) {
     console.error('CRITICAL: Database not available');
@@ -39,6 +41,8 @@ export async function storeInDatabase(posts, comments, env, platformId = 'claude
         post.keywords,
         platformId
       ).run();
+
+      await summarizeItemOnce(post, 'post', env, platformId);
     }
 
     // Store comments with platform_id
@@ -61,6 +65,8 @@ export async function storeInDatabase(posts, comments, env, platformId = 'claude
         comment.created_at,
         platformId
       ).run();
+
+      await summarizeItemOnce(comment, 'comment', env, platformId);
     }
 
     // Calculate weighted sentiment (posts = 3x weight, comments = 1x weight)
@@ -90,8 +96,10 @@ export async function storeInDatabase(posts, comments, env, platformId = 'claude
       weightedAvgSentiment
     ).run();
 
-    console.log(`Successfully stored ${posts.length} posts and ${comments.length} comments`);
-    console.log('Weighted sentiment calculated:', weightedAvgSentiment);
+    console.log(`Stored ${posts.length} posts and ${comments.length} comments for ${platformId}`);
+    if (env.DEBUG_LOGS === 'true') {
+      console.log('Weighted sentiment calculated:', weightedAvgSentiment);
+    }
   } catch (error) {
     console.error('Database storage error:', {
       error: error.message,
@@ -101,6 +109,170 @@ export async function storeInDatabase(posts, comments, env, platformId = 'claude
     });
     throw error;
   }
+}
+
+async function summarizeItemOnce(item, itemType, env, platformId) {
+  try {
+    const itemId = item.id;
+    if (!itemId) return;
+
+    const existing = await env.DB.prepare(`
+      SELECT 1 FROM summary_processed_items
+      WHERE item_type = ? AND item_id = ?
+      LIMIT 1
+    `).bind(itemType, itemId).first();
+
+    if (existing) return;
+
+    const weight = itemType === 'post' ? 3 : 1;
+    const sentiment = typeof item.sentiment === 'number' ? item.sentiment : 0.5;
+    const date = new Date().toISOString().slice(0, 10);
+    const month = date.slice(0, 7);
+    const category = typeof item.category === 'string' ? item.category.trim() : '';
+
+    await incrementSentimentSummaries(env, platformId, date, month, sentiment, weight, itemType);
+
+    if (category) {
+      await incrementTopicSummaries(env, platformId, date, category, sentiment, weight);
+    }
+
+    for (const keyword of extractSummaryKeywords(item.keywords)) {
+      await incrementKeywordSummaries(env, platformId, date, keyword, sentiment, weight);
+    }
+
+    await env.DB.prepare(`
+      INSERT OR IGNORE INTO summary_processed_items (item_type, item_id)
+      VALUES (?, ?)
+    `).bind(itemType, itemId).run();
+  } catch (error) {
+    console.error('Summary update error:', {
+      itemType,
+      itemId: item?.id,
+      error: error.message
+    });
+  }
+}
+
+async function incrementSentimentSummaries(env, platformId, date, month, sentiment, weight, itemType) {
+  const postCount = itemType === 'post' ? 1 : 0;
+  const commentCount = itemType === 'comment' ? 1 : 0;
+
+  await env.DB.prepare(`
+    INSERT INTO summary_sentiment_daily
+      (platform_id, date, sentiment_sum, sentiment_weight, post_count, comment_count)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(platform_id, date) DO UPDATE SET
+      sentiment_sum = sentiment_sum + excluded.sentiment_sum,
+      sentiment_weight = sentiment_weight + excluded.sentiment_weight,
+      post_count = post_count + excluded.post_count,
+      comment_count = comment_count + excluded.comment_count
+  `).bind(platformId, date, sentiment * weight, weight, postCount, commentCount).run();
+
+  await env.DB.prepare(`
+    INSERT INTO summary_sentiment_monthly
+      (platform_id, month, sentiment_sum, sentiment_weight, post_count, comment_count)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(platform_id, month) DO UPDATE SET
+      sentiment_sum = sentiment_sum + excluded.sentiment_sum,
+      sentiment_weight = sentiment_weight + excluded.sentiment_weight,
+      post_count = post_count + excluded.post_count,
+      comment_count = comment_count + excluded.comment_count
+  `).bind(platformId, month, sentiment * weight, weight, postCount, commentCount).run();
+}
+
+async function incrementTopicSummaries(env, platformId, date, category, sentiment, weight) {
+  await env.DB.prepare(`
+    INSERT INTO summary_topic_daily
+      (platform_id, date, category, sentiment_sum, sentiment_weight, weighted_count, reference_count)
+    VALUES (?, ?, ?, ?, ?, ?, 1)
+    ON CONFLICT(platform_id, date, category) DO UPDATE SET
+      sentiment_sum = sentiment_sum + excluded.sentiment_sum,
+      sentiment_weight = sentiment_weight + excluded.sentiment_weight,
+      weighted_count = weighted_count + excluded.weighted_count,
+      reference_count = reference_count + excluded.reference_count
+  `).bind(platformId, date, category, sentiment * weight, weight, weight).run();
+
+  await env.DB.prepare(`
+    INSERT INTO summary_topic_totals
+      (platform_id, category, sentiment_sum, sentiment_weight, weighted_count, reference_count)
+    VALUES (?, ?, ?, ?, ?, 1)
+    ON CONFLICT(platform_id, category) DO UPDATE SET
+      sentiment_sum = sentiment_sum + excluded.sentiment_sum,
+      sentiment_weight = sentiment_weight + excluded.sentiment_weight,
+      weighted_count = weighted_count + excluded.weighted_count,
+      reference_count = reference_count + excluded.reference_count
+  `).bind(platformId, category, sentiment * weight, weight, weight).run();
+}
+
+async function incrementKeywordSummaries(env, platformId, date, keyword, sentiment, weight) {
+  await env.DB.prepare(`
+    INSERT INTO summary_keyword_daily
+      (platform_id, date, keyword, sentiment_sum, sentiment_weight, count)
+    VALUES (?, ?, ?, ?, ?, 1)
+    ON CONFLICT(platform_id, date, keyword) DO UPDATE SET
+      sentiment_sum = sentiment_sum + excluded.sentiment_sum,
+      sentiment_weight = sentiment_weight + excluded.sentiment_weight,
+      count = count + excluded.count
+  `).bind(platformId, date, keyword, sentiment * weight, weight).run();
+
+  await env.DB.prepare(`
+    INSERT INTO summary_keyword_totals
+      (platform_id, keyword, sentiment_sum, sentiment_weight, count)
+    VALUES (?, ?, ?, ?, 1)
+    ON CONFLICT(platform_id, keyword) DO UPDATE SET
+      sentiment_sum = sentiment_sum + excluded.sentiment_sum,
+      sentiment_weight = sentiment_weight + excluded.sentiment_weight,
+      count = count + excluded.count
+  `).bind(platformId, keyword, sentiment * weight, weight).run();
+}
+
+function extractSummaryKeywords(keywordsValue) {
+  if (!keywordsValue) return [];
+
+  let keywords;
+  try {
+    keywords = Array.isArray(keywordsValue) ? keywordsValue : JSON.parse(keywordsValue);
+  } catch (error) {
+    keywords = String(keywordsValue).split(',');
+  }
+
+  if (!Array.isArray(keywords)) return [];
+
+  const normalized = keywords
+    .map(normalizeSummaryKeyword)
+    .filter(Boolean);
+
+  return [...new Set(normalized)];
+}
+
+function normalizeSummaryKeyword(keyword) {
+  if (typeof keyword !== 'string') return null;
+
+  const raw = keyword.trim().toLowerCase();
+  if (!raw || raw.length <= 1) return null;
+
+  const compact = raw.replace(/[-\s]/g, '');
+  let canonical = raw;
+  if (['gpt4', 'gpt40', 'gpt4o'].includes(compact)) canonical = 'GPT-4';
+  if (['api', 'apis'].includes(raw)) canonical = 'API';
+  if (raw === 'mcp') canonical = 'MCP';
+  if (raw === 'tdd') canonical = 'TDD';
+
+  const blockedExact = new Set([
+    'ai', 'assistant', 'assistants', 'model', 'models', 'llm', 'llms',
+    'general', 'good', 'bad', 'better', 'worse', 'why', 'what', 'how',
+    'image', 'images', 'vision', 'bot', 'bots', 'generator', 'generators'
+  ]);
+  const blockedParts = [
+    'gpt', 'image', 'vision', 'bot', 'generator', 'dall-e',
+    'claude', 'anthropic', 'chatgpt', 'openai', 'gemini', 'google', 'bard', 'palm'
+  ];
+
+  const comparable = canonical.toLowerCase();
+  if (blockedExact.has(comparable)) return null;
+  if (blockedParts.some(part => comparable.includes(part))) return null;
+
+  return canonical;
 }
 
 /**

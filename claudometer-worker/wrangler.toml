@@ -32,7 +32,8 @@ crons = [
   "0 * * * *",   # Claude AI - every hour at :00 minutes
   "15 * * * *",  # ChatGPT - every hour at :15 minutes  
   "30 * * * *",  # Google Gemini - every hour at :30 minutes
-  "45 * * * *"   # Cache refresh - warm all cache keys at :45 minutes
+  "45 * * * *",  # Cache refresh - warm all cache keys at :45 minutes
+  "45 3 * * *"   # Daily raw text retention - compact old post/comment text
 ]
 
 # Enable logging for debugging

@@ -5,7 +5,6 @@
 
 // Import service functions
 import { getCacheKey, getFromCache, setCache, addCacheHeaders } from '../services/cache.service.js';
-import { getTopicColor } from '../services/database.service.js';
 import { getCorsHeaders } from '../utils/cors.js';
 import { getTimeAgo } from '../utils/helpers.js';
 
@@ -56,12 +55,11 @@ export async function getCurrentSentiment(env, url) {
       `);
       const latestResult = await latestStmt.bind(platformId).first();
       
-      // Get average sentiment for the selected period
-      const daysBack = period === '24h' ? 1 : period === '7d' ? 7 : period === '30d' ? 30 : 365;
+      const daysBack = period === '24h' ? 1 : period === '7d' ? 7 : period === '30d' ? 30 : null;
       const avgStmt = env.DB.prepare(`
         SELECT AVG(weighted_sentiment) as avg_sentiment, SUM(post_count) as total_posts, SUM(comment_count) as total_comments
-        FROM sentiment_hourly 
-        WHERE platform_id = ? AND hour >= datetime('now', '-${daysBack} days')
+        FROM sentiment_hourly
+        WHERE platform_id = ?${daysBack ? ` AND hour >= datetime('now', '-${daysBack} days')` : ''}
       `);
       const avgResult = await avgStmt.bind(platformId).first();
       
@@ -177,6 +175,78 @@ export async function getTimeSeriesData(env, url) {
 }
 
 /**
+ * Gets all dashboard data in one response.
+ * @param {Object} env - Cloudflare Workers environment
+ * @param {URL} url - Request URL with query parameters
+ * @returns {Response} JSON response with all dashboard datasets
+ */
+export async function getDashboardData(env, url) {
+  try {
+    const period = url?.searchParams?.get('period') || '24h';
+    const validPeriods = ['24h', '7d', '30d', 'all'];
+
+    if (!validPeriods.includes(period)) {
+      return new Response(JSON.stringify({ error: 'Invalid period. Use: 24h, 7d, 30d, all' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json', ...getCorsHeaders(env) }
+      });
+    }
+
+    const cacheKey = getCacheKey('dashboard', { period });
+    const cached = await getFromCache(cacheKey, env);
+    if (cached) {
+      return new Response(JSON.stringify(cached), {
+        headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
+      });
+    }
+
+    const endpointUrl = endpoint => new URL(`${endpoint}?period=${period}`, url.origin);
+    const platformsUrl = new URL('/platforms', url.origin);
+
+    const [
+      currentRes,
+      hourlyRes,
+      topicsRes,
+      keywordsRes,
+      postsRes,
+      platformsRes
+    ] = await Promise.all([
+      getCurrentSentiment(env, endpointUrl('/current-sentiment')),
+      getTimeSeriesData(env, endpointUrl('/hourly-data')),
+      getTopicData(env, endpointUrl('/topics')),
+      getKeywordData(env, endpointUrl('/keywords')),
+      getRecentPosts(env, endpointUrl('/recent-posts')),
+      getPlatformData(env, platformsUrl)
+    ]);
+
+    const dashboardData = {
+      current_sentiment: await currentRes.json(),
+      hourly_data: await hourlyRes.json(),
+      topics: await topicsRes.json(),
+      keywords: await keywordsRes.json(),
+      recent_posts: await postsRes.json(),
+      platforms: await platformsRes.json(),
+      metadata: {
+        period,
+        generated_at: new Date().toISOString()
+      }
+    };
+
+    await setCache(cacheKey, dashboardData, env);
+
+    return new Response(JSON.stringify(dashboardData), {
+      headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
+    });
+  } catch (error) {
+    console.error('getDashboardData error:', error);
+    return new Response(JSON.stringify({ error: 'Failed to load dashboard data' }), {
+      status: 500,
+      headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
+    });
+  }
+}
+
+/**
  * Gets topic distribution data - grouped by platform by default, single platform if specified
  * @param {Object} env - Cloudflare Workers environment
  * @param {URL} url - Request URL with query parameters
@@ -203,151 +273,35 @@ export async function getTopicData(env, url) {
         headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
       });
     }
-    
-    // Calculate date filter based on period
-    const daysBack = period === '24h' ? 1 : period === '7d' ? 7 : period === '30d' ? 30 : 365;
-    const dateFilter = period === 'all' ? '' : `AND processed_at > datetime("now", "-${daysBack} days")`;
-    
-    // Single platform request - return array format (existing logic)
+
+    const topicColors = await getTopicColorMap(env);
+    const platformData = {};
+
     if (platform) {
-      // Get topics from category field with post/comment counts and weighted sentiment
-      const postsQuery = `SELECT category, COUNT(*) as count, AVG(sentiment) as avg_sentiment FROM posts WHERE category IS NOT NULL ${dateFilter} AND platform_id = ? GROUP BY category`;
-      const commentsQuery = `SELECT category, COUNT(*) as count, AVG(sentiment) as avg_sentiment FROM comments WHERE category IS NOT NULL ${dateFilter} AND platform_id = ? GROUP BY category`;
-      
-      const postsStmt = env.DB.prepare(postsQuery);
-      const commentsStmt = env.DB.prepare(commentsQuery);
-      
-      const [postsResults, commentsResults] = await Promise.all([
-        postsStmt.bind(platform).all(),
-        commentsStmt.bind(platform).all()
-      ]);
-      
-      // Combine and weight the data (posts = 3x weight, comments = 1x weight)
-      const categoryMap = {};
-      
-      postsResults.results.forEach(row => {
-        categoryMap[row.category] = {
-          name: row.category,
-          totalSentiment: (row.avg_sentiment || 0.5) * row.count * 3,
-          totalWeight: row.count * 3,
-          count: row.count * 3,
-          actualCount: row.count
-        };
-      });
-      
-      commentsResults.results.forEach(row => {
-        if (categoryMap[row.category]) {
-          categoryMap[row.category].totalSentiment += (row.avg_sentiment || 0.5) * row.count;
-          categoryMap[row.category].totalWeight += row.count;
-          categoryMap[row.category].count += row.count;
-          categoryMap[row.category].actualCount += row.count;
-        } else {
-          categoryMap[row.category] = {
-            name: row.category,
-            totalSentiment: (row.avg_sentiment || 0.5) * row.count,
-            totalWeight: row.count,
-            count: row.count,
-            actualCount: row.count
-          };
-        }
-      });
-      
-      const total = Object.values(categoryMap).reduce((sum, cat) => sum + cat.count, 0);
-      
-      const topicData = await Promise.all(
-        Object.values(categoryMap).map(async cat => ({
-          name: cat.name,
-          value: total > 0 ? Math.round((cat.count / total) * 100) : 0,
-          sentiment: cat.totalWeight > 0 ? cat.totalSentiment / cat.totalWeight : 0.5,
-          color: await getTopicColor(cat.name, env),
-          referenceCount: cat.actualCount
-        }))
-      );
-      
+      const topicData = await getSummaryTopicsForPlatform(env, period, platform, topicColors, null);
       await setCache(cacheKey, topicData, env);
-      
+
       return new Response(JSON.stringify(topicData), {
         headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
       });
     }
-    
-    // Multi-platform request - return platform-grouped object
-    // Get available platforms
+
     const platformsResult = await env.DB.prepare('SELECT id FROM platforms WHERE active = 1 ORDER BY id').all();
     const platforms = platformsResult.results.map(p => p.id);
-    
-    const platformData = {};
-    
-    // Get data for each platform
+
     for (const platformId of platforms) {
-      const postsQuery = `SELECT category, COUNT(*) as count, AVG(sentiment) as avg_sentiment FROM posts WHERE category IS NOT NULL ${dateFilter} AND platform_id = ? GROUP BY category`;
-      const commentsQuery = `SELECT category, COUNT(*) as count, AVG(sentiment) as avg_sentiment FROM comments WHERE category IS NOT NULL ${dateFilter} AND platform_id = ? GROUP BY category`;
-      
-      const postsStmt = env.DB.prepare(postsQuery);
-      const commentsStmt = env.DB.prepare(commentsQuery);
-      
-      const [postsResults, commentsResults] = await Promise.all([
-        postsStmt.bind(platformId).all(),
-        commentsStmt.bind(platformId).all()
-      ]);
-      
-      // Combine and weight the data for this platform
-      const categoryMap = {};
-      
-      postsResults.results.forEach(row => {
-        categoryMap[row.category] = {
-          name: row.category,
-          totalSentiment: (row.avg_sentiment || 0.5) * row.count * 3,
-          totalWeight: row.count * 3,
-          count: row.count * 3,
-          actualCount: row.count
-        };
-      });
-      
-      commentsResults.results.forEach(row => {
-        if (categoryMap[row.category]) {
-          categoryMap[row.category].totalSentiment += (row.avg_sentiment || 0.5) * row.count;
-          categoryMap[row.category].totalWeight += row.count;
-          categoryMap[row.category].count += row.count;
-          categoryMap[row.category].actualCount += row.count;
-        } else {
-          categoryMap[row.category] = {
-            name: row.category,
-            totalSentiment: (row.avg_sentiment || 0.5) * row.count,
-            totalWeight: row.count,
-            count: row.count,
-            actualCount: row.count
-          };
-        }
-      });
-      
-      const total = Object.values(categoryMap).reduce((sum, cat) => sum + cat.count, 0);
-      
-      // Get top 10 topics for this platform
-      platformData[platformId] = await Promise.all(
-        Object.values(categoryMap)
-          .sort((a, b) => b.count - a.count)
-          .slice(0, 10)
-          .map(async cat => ({
-            name: cat.name,
-            value: total > 0 ? Math.round((cat.count / total) * 100) : 0,
-            sentiment: cat.totalWeight > 0 ? cat.totalSentiment / cat.totalWeight : 0.5,
-            color: await getTopicColor(cat.name, env),
-            referenceCount: cat.actualCount
-          }))
-      );
+      platformData[platformId] = await getSummaryTopicsForPlatform(env, period, platformId, topicColors, 10);
     }
-    
-    // Cache the result
+
     await setCache(cacheKey, platformData, env);
-    
+
     return new Response(JSON.stringify(platformData), {
       headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
     });
   } catch (error) {
     console.error('Error in getTopicData:', error);
     // Return empty platform structure for fallback
-    const fallback = platform ? [] : { claude: [], chatgpt: [], gemini: [] };
+    const fallback = url?.searchParams?.get('platform') ? [] : { claude: [], chatgpt: [], gemini: [] };
     return new Response(JSON.stringify(fallback), {
       headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
     });
@@ -381,188 +335,122 @@ export async function getKeywordData(env, url) {
         headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
       });
     }
-    
-    // Calculate date filter based on period
-    const daysBack = period === '24h' ? 1 : period === '7d' ? 7 : period === '30d' ? 30 : 365;
-    const dateFilter = period === 'all' ? '' : `AND processed_at > datetime("now", "-${daysBack} days")`;
-    
-    // Single platform request - return array format (existing logic)
+
     if (platform) {
-      // Get keywords from both posts and comments
-      const postsQuery = `SELECT keywords, sentiment FROM posts WHERE keywords IS NOT NULL ${dateFilter} AND platform_id = ?`;
-      const commentsQuery = `SELECT keywords, sentiment FROM comments WHERE keywords IS NOT NULL ${dateFilter} AND platform_id = ?`;
-      
-      const postsStmt = env.DB.prepare(postsQuery);
-      const commentsStmt = env.DB.prepare(commentsQuery);
-      
-      const [postsResults, commentsResults] = await Promise.all([
-        postsStmt.bind(platform).all(),
-        commentsStmt.bind(platform).all()
-      ]);
-      
-      const keywordCounts = {};
-      const keywordSentiments = {};
-      
-      // Process posts (weighted sentiment)
-      postsResults.results.forEach(row => {
-        if (row.keywords) {
-          try {
-            const keywords = JSON.parse(row.keywords);
-            keywords.forEach(keyword => {
-              keywordCounts[keyword] = (keywordCounts[keyword] || 0) + 1;
-              keywordSentiments[keyword] = keywordSentiments[keyword] || [];
-              keywordSentiments[keyword].push(row.sentiment, row.sentiment, row.sentiment);
-            });
-          } catch (e) {
-            const keywords = row.keywords.split(',');
-            keywords.forEach(keyword => {
-              keyword = keyword.trim();
-              if (keyword) {
-                keywordCounts[keyword] = (keywordCounts[keyword] || 0) + 1;
-                keywordSentiments[keyword] = keywordSentiments[keyword] || [];
-                keywordSentiments[keyword].push(row.sentiment, row.sentiment, row.sentiment);
-              }
-            });
-          }
-        }
-      });
-      
-      // Process comments (1x sentiment weight)
-      commentsResults.results.forEach(row => {
-        if (row.keywords) {
-          try {
-            const keywords = JSON.parse(row.keywords);
-            keywords.forEach(keyword => {
-              keywordCounts[keyword] = (keywordCounts[keyword] || 0) + 1;
-              keywordSentiments[keyword] = keywordSentiments[keyword] || [];
-              keywordSentiments[keyword].push(row.sentiment);
-            });
-          } catch (e) {
-            const keywords = row.keywords.split(',');
-            keywords.forEach(keyword => {
-              keyword = keyword.trim();
-              if (keyword) {
-                keywordCounts[keyword] = (keywordCounts[keyword] || 0) + 1;
-                keywordSentiments[keyword] = keywordSentiments[keyword] || [];
-                keywordSentiments[keyword].push(row.sentiment);
-              }
-            });
-          }
-        }
-      });
-      
-      const keywordData = Object.entries(keywordCounts)
-        .map(([keyword, count]) => ({
-          keyword,
-          count,
-          sentiment: keywordSentiments[keyword].reduce((sum, s) => sum + s, 0) / keywordSentiments[keyword].length
-        }))
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 20);
-      
+      const keywordData = await getSummaryKeywordsForPlatform(env, period, platform, 20);
       await setCache(cacheKey, keywordData, env);
-      
+
       return new Response(JSON.stringify(keywordData), {
         headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
       });
     }
-    
-    // Multi-platform request - return platform-grouped object
-    // Get available platforms
+
     const platformsResult = await env.DB.prepare('SELECT id FROM platforms WHERE active = 1 ORDER BY id').all();
     const platforms = platformsResult.results.map(p => p.id);
-    
     const platformData = {};
-    
-    // Get data for each platform
+
     for (const platformId of platforms) {
-      const postsQuery = `SELECT keywords, sentiment FROM posts WHERE keywords IS NOT NULL ${dateFilter} AND platform_id = ?`;
-      const commentsQuery = `SELECT keywords, sentiment FROM comments WHERE keywords IS NOT NULL ${dateFilter} AND platform_id = ?`;
-      
-      const postsStmt = env.DB.prepare(postsQuery);
-      const commentsStmt = env.DB.prepare(commentsQuery);
-      
-      const [postsResults, commentsResults] = await Promise.all([
-        postsStmt.bind(platformId).all(),
-        commentsStmt.bind(platformId).all()
-      ]);
-      
-      const keywordCounts = {};
-      const keywordSentiments = {};
-      
-      // Process posts for this platform (weighted sentiment)
-      postsResults.results.forEach(row => {
-        if (row.keywords) {
-          try {
-            const keywords = JSON.parse(row.keywords);
-            keywords.forEach(keyword => {
-              keywordCounts[keyword] = (keywordCounts[keyword] || 0) + 1;
-              keywordSentiments[keyword] = keywordSentiments[keyword] || [];
-              keywordSentiments[keyword].push(row.sentiment, row.sentiment, row.sentiment);
-            });
-          } catch (e) {
-            const keywords = row.keywords.split(',');
-            keywords.forEach(keyword => {
-              keyword = keyword.trim();
-              if (keyword) {
-                keywordCounts[keyword] = (keywordCounts[keyword] || 0) + 1;
-                keywordSentiments[keyword] = keywordSentiments[keyword] || [];
-                keywordSentiments[keyword].push(row.sentiment, row.sentiment, row.sentiment);
-              }
-            });
-          }
-        }
-      });
-      
-      // Process comments for this platform (1x sentiment weight)  
-      commentsResults.results.forEach(row => {
-        if (row.keywords) {
-          try {
-            const keywords = JSON.parse(row.keywords);
-            keywords.forEach(keyword => {
-              keywordCounts[keyword] = (keywordCounts[keyword] || 0) + 1;
-              keywordSentiments[keyword] = keywordSentiments[keyword] || [];
-              keywordSentiments[keyword].push(row.sentiment);
-            });
-          } catch (e) {
-            const keywords = row.keywords.split(',');
-            keywords.forEach(keyword => {
-              keyword = keyword.trim();
-              if (keyword) {
-                keywordCounts[keyword] = (keywordCounts[keyword] || 0) + 1;
-                keywordSentiments[keyword] = keywordSentiments[keyword] || [];
-                keywordSentiments[keyword].push(row.sentiment);
-              }
-            });
-          }
-        }
-      });
-      
-      // Get top 15 keywords for this platform
-      platformData[platformId] = Object.entries(keywordCounts)
-        .map(([keyword, count]) => ({
-          keyword,
-          count,
-          sentiment: keywordSentiments[keyword].reduce((sum, s) => sum + s, 0) / keywordSentiments[keyword].length
-        }))
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 15);
+      platformData[platformId] = await getSummaryKeywordsForPlatform(env, period, platformId, 15);
     }
-    
-    // Cache the result
+
     await setCache(cacheKey, platformData, env);
-    
+
     return new Response(JSON.stringify(platformData), {
       headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
     });
   } catch (error) {
     console.error('Error in getKeywordData:', error);
     // Return empty platform structure for fallback
-    const fallback = platform ? [] : { claude: [], chatgpt: [], gemini: [] };
+    const fallback = url?.searchParams?.get('platform') ? [] : { claude: [], chatgpt: [], gemini: [] };
     return new Response(JSON.stringify(fallback), {
       headers: addCacheHeaders({ 'Content-Type': 'application/json', ...getCorsHeaders(env) })
     });
   }
+}
+
+function getSummaryDateCondition(period) {
+  if (period === '24h') return "date >= date('now', '-1 day')";
+  if (period === '7d') return "date >= date('now', '-6 days')";
+  if (period === '30d') return "date >= date('now', '-29 days')";
+  return null;
+}
+
+async function getTopicColorMap(env) {
+  try {
+    const results = await env.DB.prepare('SELECT name, color FROM topics').all();
+    return Object.fromEntries(results.results.map(row => [row.name, row.color]));
+  } catch (error) {
+    console.error('Error loading topic colors:', error);
+    return {};
+  }
+}
+
+async function getSummaryTopicsForPlatform(env, period, platformId, topicColors, limit = null) {
+  const dateCondition = getSummaryDateCondition(period);
+  const query = period === 'all'
+    ? `
+      SELECT category, sentiment_sum, sentiment_weight, weighted_count, reference_count
+      FROM summary_topic_totals
+      WHERE platform_id = ?
+      ORDER BY weighted_count DESC
+      ${limit ? 'LIMIT ?' : ''}
+    `
+    : `
+      SELECT
+        category,
+        SUM(sentiment_sum) as sentiment_sum,
+        SUM(sentiment_weight) as sentiment_weight,
+        SUM(weighted_count) as weighted_count,
+        SUM(reference_count) as reference_count
+      FROM summary_topic_daily
+      WHERE platform_id = ? AND ${dateCondition}
+      GROUP BY category
+      ORDER BY weighted_count DESC
+      ${limit ? 'LIMIT ?' : ''}
+    `;
+
+  const stmt = env.DB.prepare(query);
+  const results = limit ? await stmt.bind(platformId, limit).all() : await stmt.bind(platformId).all();
+  const total = results.results.reduce((sum, row) => sum + (row.weighted_count || 0), 0);
+
+  return results.results.map(row => ({
+    name: row.category,
+    value: total > 0 ? Math.round(((row.weighted_count || 0) / total) * 100) : 0,
+    sentiment: row.sentiment_weight > 0 ? row.sentiment_sum / row.sentiment_weight : 0.5,
+    color: topicColors[row.category] || '#CCCCCC',
+    referenceCount: row.reference_count || 0
+  }));
+}
+
+async function getSummaryKeywordsForPlatform(env, period, platformId, limit) {
+  const dateCondition = getSummaryDateCondition(period);
+  const query = period === 'all'
+    ? `
+      SELECT keyword, sentiment_sum, sentiment_weight, count
+      FROM summary_keyword_totals
+      WHERE platform_id = ?
+      ORDER BY count DESC
+      LIMIT ?
+    `
+    : `
+      SELECT
+        keyword,
+        SUM(sentiment_sum) as sentiment_sum,
+        SUM(sentiment_weight) as sentiment_weight,
+        SUM(count) as count
+      FROM summary_keyword_daily
+      WHERE platform_id = ? AND ${dateCondition}
+      GROUP BY keyword
+      ORDER BY count DESC
+      LIMIT ?
+    `;
+
+  const results = await env.DB.prepare(query).bind(platformId, limit).all();
+  return results.results.map(row => ({
+    keyword: row.keyword,
+    count: row.count || 0,
+    sentiment: row.sentiment_weight > 0 ? row.sentiment_sum / row.sentiment_weight : 0.5
+  }));
 }
 
 /**
@@ -973,38 +861,55 @@ async function getMultiPlatformHourlyDataUncached(env) {
 
 async function getMultiPlatformDailyAggregatedDataUncached(env, period) {
   try {
-    const daysBack = period === '7d' ? 7 : period === '30d' ? 30 : 365; // 'all' = 1 year max
-    
     // Get available platforms
     const platformsResult = await env.DB.prepare('SELECT id, display_name, color FROM platforms WHERE active = 1 ORDER BY id').all();
     const platforms = platformsResult.results;
-    
-    const stmt = env.DB.prepare(`
-      SELECT 
-        date(hour) as date,
-        platform_id,
-        AVG(weighted_sentiment) as sentiment,
-        SUM(post_count) as post_count,
-        SUM(comment_count) as comment_count,
-        SUM(post_count + comment_count) as total_posts
-      FROM sentiment_hourly 
-      WHERE hour >= datetime('now', '-${daysBack} days')
-      GROUP BY date(hour), platform_id
-      ORDER BY date DESC, platform_id ASC
-    `);
-    
+
+    const dateCondition = getSummaryDateCondition(period);
+    const stmt = period === 'all'
+      ? env.DB.prepare(`
+        SELECT
+          month as bucket,
+          platform_id,
+          sentiment_sum / NULLIF(sentiment_weight, 0) as sentiment,
+          post_count,
+          comment_count,
+          post_count + comment_count as total_posts
+        FROM summary_sentiment_monthly
+        ORDER BY month ASC, platform_id ASC
+      `)
+      : env.DB.prepare(`
+        SELECT
+          date as bucket,
+          platform_id,
+          sentiment_sum / NULLIF(sentiment_weight, 0) as sentiment,
+          post_count,
+          comment_count,
+          post_count + comment_count as total_posts
+        FROM summary_sentiment_daily
+        WHERE ${dateCondition}
+        ORDER BY date ASC, platform_id ASC
+      `);
+
     const results = await stmt.all();
-    
+
     // Get events for the selected period (with timezone buffer)
-    const eventsStmt = env.DB.prepare(`
-      SELECT id, title, description, event_date, event_type, url
-      FROM events 
-      WHERE event_date >= datetime('now', '-${daysBack} days', '-2 hours') 
-        AND event_date <= datetime('now', '+2 hours')
-      ORDER BY event_date ASC
-    `);
+    const eventsStmt = period === 'all'
+      ? env.DB.prepare(`
+        SELECT id, title, description, event_date, event_type, url
+        FROM events
+        WHERE event_date <= datetime('now', '+2 hours')
+        ORDER BY event_date ASC
+      `)
+      : env.DB.prepare(`
+        SELECT id, title, description, event_date, event_type, url
+        FROM events
+        WHERE event_date >= datetime('now', '-${period === '7d' ? 7 : 30} days', '-2 hours')
+          AND event_date <= datetime('now', '+2 hours')
+        ORDER BY event_date ASC
+      `);
     const eventsResults = await eventsStmt.all();
-    
+
     // Transform events data
     const events = eventsResults.results.map(row => ({
       id: row.id,
@@ -1014,29 +919,41 @@ async function getMultiPlatformDailyAggregatedDataUncached(env, period) {
       type: row.event_type,
       url: row.url
     }));
-    
-    // Group data by date
-    const dateMap = {};
+
+    // Group data by date/month bucket
+    const bucketMap = {};
     results.results.forEach(row => {
-      const date = row.date;
-      if (!dateMap[date]) {
-        dateMap[date] = {};
+      const bucket = row.bucket;
+      if (!bucketMap[bucket]) {
+        bucketMap[bucket] = {};
       }
-      
-      dateMap[date][row.platform_id] = {
+
+      bucketMap[bucket][row.platform_id] = {
         sentiment: row.sentiment || 0.5,
         post_count: row.post_count || 0,
         comment_count: row.comment_count || 0,
         posts: row.total_posts || 0
       };
     });
-    
+
+    let buckets = Object.keys(bucketMap).sort();
+    if (period === 'all') {
+      const activePlatformIds = platforms.map(platform => platform.id);
+      const firstCompleteBucketIndex = buckets.findIndex(bucket =>
+        activePlatformIds.every(platformId => bucketMap[bucket][platformId])
+      );
+
+      if (firstCompleteBucketIndex > 0) {
+        buckets = buckets.slice(firstCompleteBucketIndex);
+      }
+    }
+
     // Convert to array format
-    const dailyData = Object.keys(dateMap).sort().reverse().map(date => ({
-      time: date + 'T00:00:00Z', // Standardize format
-      platforms: dateMap[date]
+    const trendData = buckets.map(bucket => ({
+      time: period === 'all' ? `${bucket}-01T00:00:00Z` : `${bucket}T00:00:00Z`,
+      platforms: bucketMap[bucket]
     }));
-    
+
     // Create platform metadata
     const platformsMetadata = platforms.map(p => ({
       id: p.id,
@@ -1045,7 +962,7 @@ async function getMultiPlatformDailyAggregatedDataUncached(env, period) {
     }));
     
     return {
-      data: dailyData,
+      data: trendData,
       events: events,
       platforms: platformsMetadata
     };
