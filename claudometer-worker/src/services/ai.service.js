@@ -17,7 +17,7 @@ import { sanitizeUserInput, validateOutput } from '../utils/validation.js';
  */
 export async function analyzeWithOpenAI(posts, apiKey, env, platformConfig = null, platformPrompt = null) {
   console.log(`analyzeWithOpenAI called with ${posts.length} posts`);
-  console.log('API Key status:', apiKey ? `Present (${apiKey.substring(0, 10)}...)` : 'MISSING');
+  console.log('API Key status:', apiKey ? 'Present' : 'MISSING');
   
   if (!apiKey) {
     console.error('CRITICAL: No OpenAI API key provided - throwing error');
